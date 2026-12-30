@@ -32,6 +32,7 @@ export const StakeControlsBar = memo(function StakeControlsBar() {
   const betValue = useRouletteSession((state) => state.betValue);
   const stake = useRouletteSession((state) => state.stake);
   const isLoading = useRouletteTable((state) => state.isLoading);
+  const roundIsStale = useRouletteTable((state) => state.roundIsStale);
   const isPlacingBet = useRouletteTable((state) => state.isPlacingBet);
 
   const selection = { betType, betValue, stake, balance };
@@ -39,7 +40,7 @@ export const StakeControlsBar = memo(function StakeControlsBar() {
   const potentialWin = getRoulettePotentialWin(selection);
   const parsedStake = Number(stake);
   // Betting stays open while the wheel spins: the bet queues into the next round.
-  const disabled = isLoading || isPlacingBet || submitHint !== null || offline;
+  const disabled = isLoading || roundIsStale || isPlacingBet || submitHint !== null || offline;
   const statusLine = offline
     ? OFFLINE_WRITE_MESSAGE
     : getRouletteStakeStatusLine(submitHint, getRouletteBetSummary(betType, betValue), potentialWin);

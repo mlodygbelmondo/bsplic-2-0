@@ -69,6 +69,7 @@ export const RouletteWheel = memo(function RouletteWheel() {
   const winningNumber = useRouletteTable((state) => state.currentRound?.winning_number ?? null);
   const spinStartedAt = useRouletteTable((state) => state.currentRound?.spin_started_at ?? null);
   const roundId = useRouletteTable((state) => state.currentRound?.id ?? null);
+  const roundIsStale = useRouletteTable((state) => state.roundIsStale);
 
   const motion = useRef(INITIAL_BALL_MOTION);
   const visible = useSharedValue(0);
@@ -77,6 +78,8 @@ export const RouletteWheel = memo(function RouletteWheel() {
   const glow = useSharedValue(GLOW_IDLE);
 
   useEffect(() => {
+    // The round is unknown, not over: a spin still running must not replay once it is read again.
+    if (roundIsStale) return;
     const restAt = (spin: BallSpin) => {
       cancelAnimation(orbit);
       cancelAnimation(ballTop);
@@ -131,7 +134,7 @@ export const RouletteWheel = memo(function RouletteWheel() {
         ),
       ),
     );
-  }, [phase, winningNumber, roundId, spinStartedAt, visible, orbit, ballTop, glow]);
+  }, [phase, winningNumber, roundId, spinStartedAt, roundIsStale, visible, orbit, ballTop, glow]);
 
   // Back from the background after the ball should have landed: show it in
   // the pocket instead of replaying the queued settle steps late.

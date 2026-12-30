@@ -3,7 +3,7 @@ import { AppState } from 'react-native';
 import { create } from 'zustand';
 import { shallow } from 'zustand/shallow';
 
-import { subscribeOffline } from '@/lib/connectivity';
+import { isOffline, subscribeOffline } from '@/lib/connectivity';
 import { queryClient, queryPersister } from '@/lib/query-client';
 import { readJson, writeJson, kv, secureKv } from '@/lib/storage';
 import { AUTH_STORAGE_KEY, PENDING_SIGN_OUT_KEY, supabase } from '@/lib/supabase';
@@ -80,18 +80,25 @@ function fetchProfile(userId: string, fresh = false): Promise<void> {
 
   const load = supabase.auth
     .getSession()
-    .then(({ data }) => {
+    .then(async ({ data }) => {
+      // Reconnect may have superseded this read while it waited for the session.
+      if (profileRequestId !== requestId) return;
       // Without a session (expired token, refresh failed) both reads would run as anon
       // and come back without roles: keep the cached profile until the token refreshes.
       if (!data.session) throw new Error('No session for the profile fetch');
-      return Promise.all([
+      const [profileResult, rolesResult] = await Promise.all([
         supabase.from('profiles').select('*').eq('id', userId).single(),
         supabase.from('user_roles').select('role').eq('user_id', userId),
       ]);
-    })
-    .then(([profileResult, rolesResult]) => {
       if (profileRequestId !== requestId) return;
       if (profileResult.error || !profileResult.data) {
+        // The roles may still have answered: drop the ones taken away. New ones wait for the profile.
+        const { user, isAdmin, isModerator } = useAuthStore.getState();
+        if (!rolesResult.error && user?.id === userId) {
+          const has = (role: string) => rolesResult.data.some((row) => row.role === role);
+          useAuthStore.setState({ isAdmin: isAdmin && has('admin'), isModerator: isModerator && has('moderator') });
+          persistIdentity();
+        }
         throw profileResult.error ?? new Error('Profile not found');
       }
       const current = useAuthStore.getState();
@@ -260,12 +267,12 @@ export function startAuth() {
     const resumed = appState === 'background' && next === 'active';
     appState = next;
     const userId = useAuthStore.getState().user?.id;
-    if (resumed && userId) void fetchProfile(userId);
+    if (resumed && userId && !isOffline()) void fetchProfile(userId);
   });
-  // Same when the connection comes back (a fetch that failed offline is not retried).
+  // A read on the previous connection can still be pending or fail after reconnect.
   subscribeOffline((offline) => {
     const userId = useAuthStore.getState().user?.id;
-    if (!offline && userId) void fetchProfile(userId);
+    if (!offline && userId) void fetchProfile(userId, true);
   });
 
   const timeoutId = setTimeout(() => {

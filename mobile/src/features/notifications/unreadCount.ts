@@ -13,8 +13,8 @@ export type NotificationRealtimePayload = {
 export type UnreadCountAction =
   | { type: 'realtime'; payload: NotificationRealtimePayload }
   | { type: 'mark-one-read'; notificationId: string; wasUnread: boolean }
-  | { type: 'mark-all-read' }
-  | { type: 'reconcile'; count: number };
+  | { type: 'mark-all-read'; readIds: Set<string> }
+  | { type: 'reconcile'; count: number; unreadIds?: Set<string> };
 
 export interface UnreadCountState {
   count: number;
@@ -36,13 +36,28 @@ export function reduceUnreadCountState(
 ): UnreadCountState {
   switch (action.type) {
     case 'reconcile':
-      return createUnreadCountState(action.count);
-    case 'mark-all-read':
-      return createUnreadCountState(0);
+      // A recount can finish before the realtime echoes of confirmed reads.
+      return {
+        count: normalizeCount(action.count),
+        seenUnreadNotificationIds:
+          action.unreadIds && action.unreadIds.size <= action.count
+            ? action.unreadIds
+            : new Set(),
+        countedDownNotificationIds: state.countedDownNotificationIds,
+      };
+    case 'mark-all-read': {
+      // Only ids known at press time belong to the batch. Keep later arrivals
+      // and remember the reads so their realtime echoes cannot consume them.
+      const remaining = new Set(state.seenUnreadNotificationIds);
+      for (const id of action.readIds) remaining.delete(id);
+      return {
+        count: remaining.size,
+        seenUnreadNotificationIds: remaining,
+        countedDownNotificationIds: action.readIds,
+      };
+    }
     case 'mark-one-read':
-      return action.wasUnread
-        ? decrement(state, action.notificationId)
-        : state;
+      return action.wasUnread ? decrement(state, action.notificationId) : state;
     case 'realtime':
       return applyRealtimePayload(state, action.payload);
     default:
@@ -119,7 +134,9 @@ function decrement(state: UnreadCountState, notificationId: string | null) {
   }
 
   return {
-    count: Math.max(state.count - 1, 0),
+    // A bulk update may echo rows older than the cached page. A different id
+    // cannot consume any of the unread deliveries we still know about.
+    count: Math.max(state.count - 1, seenUnreadNotificationIds.size),
     seenUnreadNotificationIds,
     countedDownNotificationIds,
   };

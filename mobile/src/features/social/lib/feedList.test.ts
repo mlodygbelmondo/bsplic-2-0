@@ -10,6 +10,7 @@ import {
   mergeFeedItemIntoPages,
   feedItemKeys,
   mergeFreshFirstPage,
+  pageItems,
   parseFeedFilter,
   trimFeedToFirstPage,
   type FeedPages,
@@ -49,9 +50,7 @@ describe('flattenFeedPages', () => {
   });
 
   it('keeps posts and coupons that share an id apart', () => {
-    const flat = flattenFeedPages(
-      pages([makePostFeedItem({ id: 'x' })], [makeCouponFeedItem({ id: 'x' })]),
-    );
+    const flat = flattenFeedPages(pages([makePostFeedItem({ id: 'x' })], [makeCouponFeedItem({ id: 'x' })]));
     expect(flat).toHaveLength(2);
   });
 });
@@ -78,16 +77,16 @@ describe('mergeFeedItemIntoPages', () => {
   it('replaces a loaded item in place', () => {
     const data = pages(makePostPage(3));
     const updated = makePostFeedItem({ id: 'post-1', content: 'Nowa treść' });
-    const merged = mergeFeedItemIntoPages(data, updated, false);
-    expect(merged.pages[0][1].content).toBe('Nowa treść');
-    expect(merged.pages[0]).toHaveLength(3);
+    const items = flattenFeedPages(mergeFeedItemIntoPages(data, updated, false));
+    expect(items[1].content).toBe('Nowa treść');
+    expect(items).toHaveLength(3);
   });
 
   it('prepends a new item only when inserts are allowed', () => {
     const data = pages(makePostPage(2));
     const fresh = makePostFeedItem({ id: 'fresh' });
     expect(mergeFeedItemIntoPages(data, fresh, false)).toBe(data);
-    expect(mergeFeedItemIntoPages(data, fresh, true).pages[0][0].id).toBe('fresh');
+    expect(flattenFeedPages(mergeFeedItemIntoPages(data, fresh, true))[0].id).toBe('fresh');
   });
 });
 
@@ -96,7 +95,7 @@ describe('mapFeedPages', () => {
     const data = pages(makePostPage(2, 0), makePostPage(2, 2));
     const next = mapFeedPages(data, (item) => (item.id === 'post-3' ? null : item));
     expect(next.pages[0]).toBe(data.pages[0]);
-    expect(next.pages[1].map((item) => item.id)).toEqual(['post-2']);
+    expect(pageItems(next.pages[1]).map((item) => item.id)).toEqual(['post-2']);
   });
 
   it('returns the same object when nothing changes', () => {
@@ -118,10 +117,11 @@ describe('mergeFreshFirstPage', () => {
     const merged = mergeFreshFirstPage(data, fresh, feedItemKeys(data));
 
     expect(merged.pages).toHaveLength(2);
-    expect(merged.pages[0].slice(0, 3).map((item) => item.id)).toEqual(['new-1', 'new-2', 'post-0']);
-    expect(merged.pages[0][2].content).toBe('Edytowany');
+    const first = pageItems(merged.pages[0]);
+    expect(first.slice(0, 3).map((item) => item.id)).toEqual(['new-1', 'new-2', 'post-0']);
+    expect(first[2].content).toBe('Edytowany');
     // Items pushed below the fresh page (post-48, post-49) stay in the list.
-    expect(merged.pages[0].map((item) => item.id)).toContain('post-49');
+    expect(first.map((item) => item.id)).toContain('post-49');
     expect(merged.pages[1]).toBe(data.pages[1]);
   });
 
@@ -135,7 +135,9 @@ describe('mergeFreshFirstPage', () => {
       ...makePostPage(45, 4),
     ];
 
-    const ids = mergeFreshFirstPage(data, fresh, feedItemKeys(data)).pages.flat().map((item) => item.id);
+    const ids = mergeFreshFirstPage(data, fresh, feedItemKeys(data))
+      .pages.flatMap(pageItems)
+      .map((item) => item.id);
 
     expect(ids).not.toContain('post-3');
     expect(ids).toContain('post-49');
@@ -149,7 +151,7 @@ describe('mergeFreshFirstPage', () => {
     const fresh = [...makePostPage(10, 0), ...makePostPage(40, 11)];
 
     const merged = mergeFreshFirstPage(data, fresh, feedItemKeys(atRequest));
-    const ids = merged.pages.flat().map((item) => item.id);
+    const ids = merged.pages.flatMap(pageItems).map((item) => item.id);
 
     expect(ids[0]).toBe('live-1');
     expect(ids[1]).toBe('post-0');
@@ -163,7 +165,9 @@ describe('mergeFreshFirstPage', () => {
     const data = pages(makePostPage(50, 0), makePostPage(50, 50));
     const fresh = [...makePostPage(5, 0), makePostFeedItem({ id: 'late-1' }), ...makePostPage(44, 5)];
 
-    const ids = mergeFreshFirstPage(data, fresh, feedItemKeys(data)).pages.flat().map((item) => item.id);
+    const ids = mergeFreshFirstPage(data, fresh, feedItemKeys(data))
+      .pages.flatMap(pageItems)
+      .map((item) => item.id);
 
     expect(ids.slice(4, 7)).toEqual(['post-4', 'late-1', 'post-5']);
     expect(ids).toHaveLength(101);
@@ -177,13 +181,24 @@ describe('mergeFreshFirstPage', () => {
     expect(merged.pageParams).toEqual([0]);
   });
 
+  it('stops paging when a refresh confirms that the shortened page is the entire feed', () => {
+    const data = pages(makePostPage(50));
+    const shortened = mapFeedPages(data, (item) => (item.id === 'post-49' ? null : item));
+    const refreshed = mergeFreshFirstPage(shortened, makePostPage(49), feedItemKeys(shortened));
+
+    expect(getNextFeedOffset(shortened.pages[0], shortened.pages)).toBe(49);
+    expect(getNextFeedOffset(refreshed.pages[0], refreshed.pages)).toBeUndefined();
+  });
+
   it('keeps items that arrived while the fresh page was loading', () => {
     const atRequest = pages(makePostPage(3));
     // A realtime insert landed on top after the request started.
     const data = pages([makePostFeedItem({ id: 'live-1' }), ...makePostPage(3)]);
     const fresh = makePostPage(3);
 
-    const ids = mergeFreshFirstPage(data, fresh, feedItemKeys(atRequest)).pages.flat().map((item) => item.id);
+    const ids = mergeFreshFirstPage(data, fresh, feedItemKeys(atRequest))
+      .pages.flatMap(pageItems)
+      .map((item) => item.id);
 
     expect(ids).toEqual(['live-1', 'post-0', 'post-1', 'post-2']);
   });

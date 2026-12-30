@@ -3,6 +3,7 @@ import { Check, Flame, Sparkles, Timer, type LucideIcon } from 'lucide-react-nat
 import { useEffect, useRef } from 'react';
 import { Switch, Text as RNText, View } from 'react-native';
 import Animated, { Easing, Keyframe, useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
+import type { CSSTransitionProperties } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { haptics } from '@/lib/haptics';
@@ -31,7 +32,7 @@ const HIGHLIGHT_TIMING = { duration: 320, easing: Easing.bezier(0.34, 1.3, 0.64,
 const COLOR_TRANSITION = {
   transitionProperty: ['backgroundColor', 'boxShadow'],
   transitionDuration: 200,
-};
+} satisfies CSSTransitionProperties;
 
 /** `.sort-sheet-item`: 320 ms rise from 14 px, 90 ms + 45 ms per item. */
 const ITEM_ENTERINGS = Array.from({ length: 6 }, (_, index) =>

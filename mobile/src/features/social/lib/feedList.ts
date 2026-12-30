@@ -1,4 +1,4 @@
-import type { InfiniteData } from '@tanstack/react-query';
+import { replaceEqualDeep, type InfiniteData } from '@tanstack/react-query';
 
 import type { SocialFeedItem } from '@/types/database';
 import { getFeedItemKey } from './routes';
@@ -6,7 +6,38 @@ import { getFeedItemKey } from './routes';
 /** Page size of `get_social_feed` (web `SOCIAL_FEED_PAGE_SIZE`; the RPC default is 30). */
 export const SOCIAL_FEED_PAGE_SIZE = 50;
 
-export type FeedPages = InfiniteData<SocialFeedItem[], number>;
+// Plain RPC responses and older persisted pages are arrays. A modified page
+// keeps its original paging decision even when items are added or removed.
+export type FeedPage =
+  | SocialFeedItem[]
+  | {
+      items: SocialFeedItem[];
+      hasMore: boolean;
+      /** Rows read at a new offset but already present in the feed. */
+      skipped?: number;
+      /** Deletions confirmed by a boundary check, consumed when appending. */
+      removed?: string[];
+    };
+export type FeedPages = InfiniteData<FeedPage, number>;
+
+export function pageItems(page: FeedPage) {
+  return Array.isArray(page) ? page : page.items;
+}
+
+function pageHasMore(page: FeedPage) {
+  return Array.isArray(page) ? page.length >= SOCIAL_FEED_PAGE_SIZE : page.hasMore;
+}
+
+function withPageItems(page: FeedPage, items: SocialFeedItem[]): FeedPage {
+  if (!Array.isArray(page)) return { ...page, items };
+  const hasMore = pageHasMore(page);
+  // Keep the array format unless the edit crossed the page-size threshold.
+  return hasMore === pageHasMore(items) ? items : { items, hasMore };
+}
+
+function loadedItemKeys(pages: FeedPage[]) {
+  return pages.flatMap((page) => pageItems(page).map(getFeedItemKey));
+}
 
 export type FeedFilter = 'all' | 'coupon' | 'post' | 'casino';
 
@@ -34,11 +65,11 @@ export function filterFeedItems(items: SocialFeedItem[], filter: FeedFilter): So
 
 /** All loaded pages as one list. Offset paging can repeat an item across pages; the first copy wins. */
 export function flattenFeedPages(data: FeedPages): SocialFeedItem[] {
-  if (data.pages.length === 1) return data.pages[0];
+  if (data.pages.length === 1) return pageItems(data.pages[0]);
   const seen = new Set<string>();
   const items: SocialFeedItem[] = [];
   for (const page of data.pages) {
-    for (const item of page) {
+    for (const item of pageItems(page)) {
       const key = getFeedItemKey(item);
       if (seen.has(key)) continue;
       seen.add(key);
@@ -52,30 +83,68 @@ export function flattenFeedPages(data: FeedPages): SocialFeedItem[] {
  * Offset of the next page: every distinct item loaded so far, including items
  * that realtime prepended (they pushed older rows down on the server too). A
  * page read after such rows were added repeats the rows they pushed down;
- * those count once.
+ * those count once. A completely repeated page advances the offset once
+ * until the missing head is recovered.
  */
-export function getNextFeedOffset(lastPage: SocialFeedItem[], allPages: SocialFeedItem[][]): number | undefined {
-  if (lastPage.length < SOCIAL_FEED_PAGE_SIZE) return undefined;
-  return new Set(allPages.flatMap((page) => page.map(getFeedItemKey))).size;
+export function getNextFeedOffset(lastPage: FeedPage, allPages: FeedPage[]): number | undefined {
+  if (!pageHasMore(lastPage)) return undefined;
+  const skipped = allPages.reduce((n, page) => n + (Array.isArray(page) ? 0 : (page.skipped ?? 0)), 0);
+  return new Set(loadedItemKeys(allPages)).size + skipped;
+}
+
+function isFeedPages(data: unknown): data is FeedPages {
+  return typeof data === 'object' && data !== null && 'pages' in data && 'pageParams' in data;
+}
+
+/**
+ * InfiniteQuery appends to the snapshot from fetch start. Commit just the new
+ * page onto the current cache so realtime edits made during the read survive.
+ * The same callback runs for select results and ordinary cache writes.
+ */
+export function shareFeedData(current: unknown, incoming: unknown) {
+  if (!isFeedPages(current) || !isFeedPages(incoming) || incoming.pages.length !== current.pages.length + 1) {
+    return replaceEqualDeep(current, incoming);
+  }
+  const known = feedItemKeys(current);
+  const snapshot = incoming.pages.slice(0, -1);
+  if (snapshot.some((page, index) => page !== current.pages[index])) {
+    for (const key of loadedItemKeys(snapshot)) known.add(key);
+  }
+  const page = incoming.pages[incoming.pages.length - 1];
+  const items = pageItems(page).filter((item) => {
+    const key = getFeedItemKey(item);
+    if (known.has(key)) return false;
+    known.add(key);
+    return true;
+  });
+  const removed = new Set(Array.isArray(page) ? [] : page.removed);
+  const base = removed.size
+    ? mapFeedPages(current, (item) => (removed.has(getFeedItemKey(item)) ? null : item))
+    : current;
+  const previous = current.pages[current.pages.length - 1];
+  // A full page can repeat after a gap. Advance past it once, without
+  // caching 50 duplicates. Stop if the next offset also makes no progress.
+  const append: FeedPage =
+    items.length === 0 && pageHasMore(page)
+      ? { items, skipped: SOCIAL_FEED_PAGE_SIZE, hasMore: Array.isArray(previous) || !previous?.skipped }
+      : { items, hasMore: pageHasMore(page) };
+  return { pages: [...base.pages, append], pageParams: incoming.pageParams };
 }
 
 /** Maps every loaded item; returning null removes it. Pages that do not change keep their identity. */
-export function mapFeedPages(
-  data: FeedPages,
-  map: (item: SocialFeedItem) => SocialFeedItem | null,
-): FeedPages {
+export function mapFeedPages(data: FeedPages, map: (item: SocialFeedItem) => SocialFeedItem | null): FeedPages {
   let changed = false;
   const pages = data.pages.map((page) => {
     let pageChanged = false;
     const next: SocialFeedItem[] = [];
-    for (const item of page) {
+    for (const item of pageItems(page)) {
       const mapped = map(item);
       if (mapped !== item) pageChanged = true;
       if (mapped) next.push(mapped);
     }
     if (!pageChanged) return page;
     changed = true;
-    return next;
+    return withPageItems(page, next);
   });
   return changed ? { ...data, pages } : data;
 }
@@ -83,17 +152,17 @@ export function mapFeedPages(
 /** Replaces a loaded item in place, or prepends it when `allowInsert` (web `mergeFeedItem`). */
 export function mergeFeedItemIntoPages(data: FeedPages, nextItem: SocialFeedItem, allowInsert: boolean): FeedPages {
   const key = getFeedItemKey(nextItem);
-  const exists = data.pages.some((page) => page.some((item) => getFeedItemKey(item) === key));
-  if (exists) {
+  if (findFeedItem(data, key)) {
     return mapFeedPages(data, (item) => (getFeedItemKey(item) === key ? nextItem : item));
   }
   if (!allowInsert) return data;
   const [first = [], ...rest] = data.pages;
-  return { ...data, pages: [[nextItem, ...first], ...rest] };
+  const updated = withPageItems(first, [nextItem, ...pageItems(first)]);
+  return { ...data, pages: [updated, ...rest] };
 }
 
 export function feedItemKeys(data: FeedPages): Set<string> {
-  return new Set(data.pages.flatMap((page) => page.map(getFeedItemKey)));
+  return new Set(loadedItemKeys(data.pages));
 }
 
 /**
@@ -113,22 +182,30 @@ export function feedItemKeys(data: FeedPages): Set<string> {
  */
 export function mergeFreshFirstPage(
   data: FeedPages,
-  fresh: SocialFeedItem[],
+  response: SocialFeedItem[],
   loadedAtRequest: ReadonlySet<string>,
 ): FeedPages {
-  const freshByKey = new Map(fresh.map((item) => [getFeedItemKey(item), item]));
-  const loadedKeys = data.pages.flatMap((page) => page.map(getFeedItemKey));
+  const loadedKeys = loadedItemKeys(data.pages);
   const loaded = new Set(loadedKeys);
-  const complete = fresh.length < SOCIAL_FEED_PAGE_SIZE;
-  if (!complete && fresh.every((item) => !loaded.has(getFeedItemKey(item)))) {
-    return { pages: [fresh], pageParams: data.pageParams.slice(0, 1) };
-  }
-  if (!complete && data.pages.length === 1) {
-    const arrived = data.pages[0].filter((item) => {
+  // An item removed while the request was in flight must stay removed.
+  const fresh = response.filter((item) => {
+    const key = getFeedItemKey(item);
+    return !loadedAtRequest.has(key) || loaded.has(key);
+  });
+  const freshByKey = new Map(fresh.map((item) => [getFeedItemKey(item), item]));
+  const complete = !pageHasMore(response);
+  if (!complete && (data.pages.length === 1 || fresh.every((item) => !loaded.has(getFeedItemKey(item))))) {
+    const arrived = pageItems(data.pages[0] ?? []).filter((item) => {
       const key = getFeedItemKey(item);
       return !loadedAtRequest.has(key) && !freshByKey.has(key);
     });
-    return { pages: [[...arrived, ...fresh]], pageParams: data.pageParams.slice(0, 1) };
+    const head = withPageItems(response, [...arrived, ...fresh]);
+    // A repeat at offset 50 already confirmed the old head as the second page.
+    const second = data.pages[1];
+    if (!Array.isArray(second) && second?.skipped && data.pageParams[1] === SOCIAL_FEED_PAGE_SIZE) {
+      return { ...data, pages: [head, data.pages[0], ...data.pages.slice(2)] };
+    }
+    return { pages: [head], pageParams: data.pageParams.slice(0, 1) };
   }
   const insertBefore = new Map<string, SocialFeedItem[]>();
   let pending: SocialFeedItem[] = [];
@@ -150,9 +227,9 @@ export function mergeFreshFirstPage(
   let changed = false;
   const pages = data.pages.map((page, pageIndex) => {
     const isLast = pageIndex === data.pages.length - 1;
-    let pageChanged = isLast && tail.length > 0;
+    let pageChanged = (isLast && tail.length > 0) || (complete && pageHasMore(page));
     const next: SocialFeedItem[] = [];
-    for (const item of page) {
+    for (const item of pageItems(page)) {
       position += 1;
       const key = getFeedItemKey(item);
       const before = insertBefore.get(key);
@@ -167,7 +244,7 @@ export function mergeFreshFirstPage(
     if (isLast) next.push(...tail);
     if (!pageChanged) return page;
     changed = true;
-    return next;
+    return withPageItems(complete ? fresh : page, next);
   });
   return changed ? { ...data, pages } : data;
 }
@@ -181,7 +258,7 @@ export function trimFeedToFirstPage(data: FeedPages): FeedPages {
 export function findFeedItem(data: FeedPages | undefined, key: string): SocialFeedItem | undefined {
   if (!data) return undefined;
   for (const page of data.pages) {
-    const found = page.find((item) => getFeedItemKey(item) === key);
+    const found = pageItems(page).find((item) => getFeedItemKey(item) === key);
     if (found) return found;
   }
   return undefined;

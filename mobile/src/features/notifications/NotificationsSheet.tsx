@@ -5,7 +5,7 @@ import { memo, useState } from 'react';
 import { Pressable, RefreshControl, ScrollView, useWindowDimensions, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { useUserId } from '@/features/auth/auth-store';
+import { useAuthStore, useUserId } from '@/features/auth/auth-store';
 import { whenOnline } from '@/lib/connectivity';
 import { haptics } from '@/lib/haptics';
 import { usePreferences } from '@/lib/preferences';
@@ -50,7 +50,7 @@ function NotificationsPanel() {
   const styles = useStyles();
   const { colors } = useTheme();
   const close = useOverlayClose();
-  const unreadCount = useUnreadNotificationsCount();
+  const unreadCount = useUnreadNotificationsCount(userId);
   const soundMuted = usePreferences((s) => !s.notificationSound);
   const [refreshing, setRefreshing] = useState(false);
 
@@ -66,9 +66,12 @@ function NotificationsPanel() {
   };
 
   const handleNotificationPress = (notification: UserNotification) => {
-    if (!userId) return;
+    if (!userId || notification.user_id !== userId || useAuthStore.getState().user?.id !== userId) return;
     void notificationsActions.markRead(userId, notification);
-    close(() => router.push(getNotificationLink(notification) as Href));
+    close(() => {
+      // The signed-in profile can change during the closing animation.
+      if (useAuthStore.getState().user?.id === userId) router.push(getNotificationLink(notification) as Href);
+    });
   };
 
   const handleRefresh = () => {

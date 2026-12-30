@@ -25,7 +25,7 @@ function formatUnreadBadge(count: number): string | null {
 export function NotificationsBell() {
   const userId = useUserId();
   useNotificationsLive(userId);
-  const unreadCount = useUnreadNotificationsCount();
+  const unreadCount = useUnreadNotificationsCount(userId);
   const styles = useStyles();
   const { colors } = useTheme();
 

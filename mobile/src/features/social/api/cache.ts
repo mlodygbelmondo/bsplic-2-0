@@ -1,7 +1,10 @@
+import { hashKey, onlineManager, type QueryKey } from '@tanstack/react-query';
+
 import { queryClient } from '@/lib/query-client';
-import type { FeedItemType, SocialComment, SocialFeedItem } from '@/types/database';
+import type { FeedItemType, ReactionEmoji, SocialComment, SocialFeedItem } from '@/types/database';
 import {
   findFeedItem,
+  flattenFeedPages,
   mapFeedPages,
   mergeFeedItemIntoPages,
   feedItemKeys,
@@ -10,9 +13,10 @@ import {
   trimFeedToFirstPage,
   type FeedPages,
 } from '../lib/feedList';
+import { applyReaction, predictToggledReaction } from '../lib/feedReactions';
 import { getFeedItemKey } from '../lib/routes';
 import { socialKeys } from './keys';
-import { fetchSocialFeed } from './social';
+import { fetchSocialFeed, fetchSocialFeedItem } from './social';
 
 /**
  * Cache helpers shared by the feed, the item page and the comment thread.
@@ -22,6 +26,36 @@ import { fetchSocialFeed } from './social';
  */
 
 type ItemUpdater = (item: SocialFeedItem) => SocialFeedItem | null;
+
+type Viewer = string | null | undefined;
+type FeedRead = ReturnType<typeof trackFeedRead>;
+
+// Reads are ordered by dispatch. A successful response protects just the
+// posts it covers from older responses. Local writes supersede pending reads.
+const pendingReads = new Set<FeedRead>();
+
+function markChanged(viewer: Viewer, key: string, source?: FeedRead) {
+  for (const read of pendingReads) {
+    if (read === source) break;
+    if (read.viewer === viewer && (!read.target || read.target === key)) read.changed.add(key);
+  }
+}
+
+function trackFeedRead(viewer: Viewer, signal?: AbortSignal, target?: string) {
+  function finish() {
+    pendingReads.delete(read);
+    signal?.removeEventListener('abort', finish);
+  }
+  const commentCounts = new Map<string, number>();
+  const withCommentCount = (item: SocialFeedItem) => {
+    const count = commentCounts.get(getFeedItemKey(item));
+    return count === undefined ? item : { ...item, comment_count: count };
+  };
+  const read = { viewer, target, changed: new Set<string>(), commentCounts, withCommentCount, finish };
+  pendingReads.add(read);
+  signal?.addEventListener('abort', finish);
+  return read;
+}
 
 const matches = (item: SocialFeedItem, itemType: FeedItemType, itemId: string) =>
   item.id === itemId && item.item_type === itemType;
@@ -37,6 +71,9 @@ export function updateFeedItemEverywhere(itemType: FeedItemType, itemId: string,
 }
 
 export function removeFeedItem(itemType: FeedItemType, itemId: string) {
+  const key = getFeedItemKey({ item_type: itemType, id: itemId });
+  for (const read of pendingReads) read.changed.add(key);
+  void queryClient.cancelQueries({ queryKey: socialKeys.itemAnyViewer(itemType, itemId) });
   updateFeedItemEverywhere(itemType, itemId, () => null);
 }
 
@@ -45,9 +82,36 @@ export function mergeFeedItem(userId: string | null | undefined, item: SocialFee
   queryClient.setQueryData<FeedPages>(socialKeys.feed(userId), (data) =>
     data ? mergeFeedItemIntoPages(data, item, allowInsert) : data,
   );
-  const itemKey = socialKeys.item(item.item_type, item.id, userId);
-  if (queryClient.getQueryData(itemKey) !== undefined) {
-    queryClient.setQueryData(itemKey, item);
+  updateCachedDetail(userId, item);
+}
+
+function updateCachedDetail(userId: Viewer, item: SocialFeedItem, next: SocialFeedItem | null = item) {
+  const key = socialKeys.item(item.item_type, item.id, userId);
+  if (queryClient.getQueryData(key) !== undefined) queryClient.setQueryData(key, next);
+}
+
+export async function refreshFeedItem(
+  userId: string,
+  itemType: FeedItemType,
+  itemId: string,
+  allowInsert: boolean,
+  signal: AbortSignal,
+) {
+  const key = getFeedItemKey({ item_type: itemType, id: itemId });
+  const read = trackFeedRead(userId, signal, key);
+  try {
+    const item = await fetchSocialFeedItem(itemType, itemId, userId);
+    if (signal.aborted || read.changed.has(key)) return false;
+    markChanged(userId, key, read);
+    if (!item) {
+      updateFeedItemEverywhere(itemType, itemId, () => null);
+      return false;
+    }
+    const added = allowInsert && !isFeedItemLoaded(userId, itemType, itemId);
+    mergeFeedItem(userId, read.withCommentCount(item), allowInsert);
+    return added;
+  } finally {
+    read.finish();
   }
 }
 
@@ -83,6 +147,7 @@ export function seedSocialItem(item: SocialFeedItem, userId: string | null | und
 
 /** Drops every page after the first (web caches and refreshes the first 50 items only). */
 export function trimFeedCache(userId: string | null | undefined) {
+  if (!onlineManager.isOnline()) return;
   queryClient.setQueryData<FeedPages>(socialKeys.feed(userId), (data) => (data ? trimFeedToFirstPage(data) : data));
 }
 
@@ -91,7 +156,7 @@ export function trimFeedCache(userId: string | null | undefined) {
  * merged into the loaded pages (see `mergeFreshFirstPage`). Resolves with the
  * number of items that were not loaded before.
  */
-export async function refreshFeedFirstPage(userId: string | null | undefined): Promise<number> {
+export async function refreshFeedFirstPage(userId: string | null | undefined, signal?: AbortSignal): Promise<number> {
   const key = socialKeys.feed(userId);
   // A page load in flight would write its pages over the merge when it lands: let it land first.
   const settlePageLoad = async () => {
@@ -100,36 +165,155 @@ export async function refreshFeedFirstPage(userId: string | null | undefined): P
       await feedQuery.fetch(undefined, { cancelRefetch: false }).catch(() => undefined);
     }
   };
-  await settlePageLoad();
-  const atRequest = queryClient.getQueryData<FeedPages>(key);
-  if (!atRequest) return 0;
-  const loadedAtRequest = feedItemKeys(atRequest);
-  const fresh = await fetchSocialFeed(SOCIAL_FEED_PAGE_SIZE, 0, userId);
-  await settlePageLoad();
-  const previous = queryClient.getQueryData<FeedPages>(key);
-  if (!previous) return 0;
-  const merged = mergeFreshFirstPage(previous, fresh, loadedAtRequest);
-  queryClient.setQueryData<FeedPages>(key, merged);
-  const before = feedItemKeys(previous);
-  return [...feedItemKeys(merged)].filter((itemKey) => !before.has(itemKey)).length;
+  if (!onlineManager.isOnline()) return 0;
+  // The subscription aborts on disconnect, blur or profile change. Standalone
+  // reads still need to notice a disconnect while the request is in flight.
+  let disconnected = false;
+  const unsubscribe = signal
+    ? undefined
+    : onlineManager.subscribe((online) => {
+        if (!online) disconnected = true;
+      });
+  const interrupted = () => disconnected || signal?.aborted;
+  let read: FeedRead | undefined;
+  try {
+    await settlePageLoad();
+    const atRequest = queryClient.getQueryData<FeedPages>(key);
+    if (!atRequest || interrupted()) return 0;
+    const loadedAtRequest = feedItemKeys(atRequest);
+    read = trackFeedRead(userId, signal);
+    const fresh = await fetchSocialFeed(SOCIAL_FEED_PAGE_SIZE, 0, userId);
+    if (interrupted()) return 0;
+    await settlePageLoad();
+    const previous = queryClient.getQueryData<FeedPages>(key);
+    if (!previous || interrupted()) return 0;
+    return commitFeedHead(read, previous, fresh, loadedAtRequest);
+  } finally {
+    read?.finish();
+    unsubscribe?.();
+  }
+}
+
+function commitFeedHead(read: FeedRead, previous: FeedPages, fresh: SocialFeedItem[], loadedAtRequest: Set<string>) {
+  const userId = read.viewer;
+  // Keep a newer copy even when the earlier page omitted that post.
+  const prior = flattenFeedPages(previous);
+  const before = new Map(prior.map((item) => [getFeedItemKey(item), item]));
+  const { changed, withCommentCount } = read;
+  for (const id of changed) {
+    if (before.has(id)) loadedAtRequest.delete(id);
+    else loadedAtRequest.add(id);
+  }
+  const rows = fresh.map((item) => {
+    const id = getFeedItemKey(item);
+    return changed.has(id) ? (before.get(id) ?? item) : withCommentCount(item);
+  });
+  const merged = mergeFreshFirstPage(previous, rows, loadedAtRequest);
+  queryClient.setQueryData<FeedPages>(socialKeys.feed(userId), merged);
+  const after = feedItemKeys(merged);
+  const returned = new Set<string>();
+  for (const item of rows) {
+    const id = getFeedItemKey(item);
+    returned.add(id);
+    if (changed.has(id) || !after.has(id)) continue;
+    markChanged(userId, id, read);
+    updateCachedDetail(userId, item);
+  }
+  // A row pushed below the page is not a deletion. Only clear a missing
+  // detail above a surviving row or when this is the entire feed.
+  let covered = fresh.length < SOCIAL_FEED_PAGE_SIZE;
+  for (let i = prior.length - 1; i >= 0; i--) {
+    const id = getFeedItemKey(prior[i]);
+    if (returned.has(id)) covered = true;
+    else if (covered && !after.has(id)) {
+      markChanged(userId, id, read);
+      updateCachedDetail(userId, prior[i], null);
+    }
+  }
+  return [...after].filter((itemKey) => !before.has(itemKey)).length;
+}
+
+// ── Reactions ─────────────────────────────────────────────────
+
+type ReactionState = Pick<SocialFeedItem, 'my_reaction' | 'reactions'>;
+
+/** Reconcile only the viewer's copy that still holds this optimistic change. */
+function stageReaction<T>(
+  key: QueryKey,
+  emoji: ReactionEmoji,
+  find: (data: T) => ReactionState | undefined,
+  move: (data: T, next: ReactionEmoji | null) => T,
+) {
+  const cache = queryClient.getQueryCache();
+  const query = cache.get<T>(hashKey(key));
+  if (!query?.state.data) return;
+  const original = find(query.state.data);
+  if (!original) return;
+  const optimistic = predictToggledReaction(original.my_reaction, emoji);
+  const saved = queryClient.setQueryData<T>(key, move(query.state.data, optimistic));
+  // React Query structurally shares data. Capture the counts it actually
+  // stored so a new server count wins, even when my_reaction is unchanged.
+  const pending = saved && find(saved);
+  return (next = original.my_reaction) => {
+    if (!pending || next === optimistic || cache.get(query.queryHash) !== query) return;
+    queryClient.setQueryData<T>(key, (current) => {
+      if (!current) return;
+      const row = find(current);
+      if (row?.my_reaction !== optimistic || row.reactions !== pending.reactions) return;
+      return move(current, next);
+    });
+  };
+}
+
+export function stageItemReaction(userId: string, itemType: FeedItemType, itemId: string, emoji: ReactionEmoji) {
+  const key = getFeedItemKey({ item_type: itemType, id: itemId });
+  markChanged(userId, key);
+  const feed = stageReaction<FeedPages>(
+    socialKeys.feed(userId),
+    emoji,
+    (data) => findFeedItem(data, key),
+    (data, next) => mapFeedPages(data, (item) => (matches(item, itemType, itemId) ? applyReaction(item, next) : item)),
+  );
+  const detail = stageReaction<SocialFeedItem>(
+    socialKeys.item(itemType, itemId, userId),
+    emoji,
+    (item) => item,
+    applyReaction,
+  );
+  return (next?: ReactionEmoji | null) => {
+    feed?.(next);
+    detail?.(next);
+  };
+}
+
+export function stageCommentReaction(userId: string, commentId: string, emoji: ReactionEmoji) {
+  const threads = queryClient.getQueriesData<SocialComment[]>({
+    queryKey: socialKeys.commentsRoot,
+    predicate: (query) => query.queryKey.at(-1) === userId,
+  });
+  const changes = threads.map(([key]) =>
+    stageReaction<SocialComment[]>(
+      key,
+      emoji,
+      (comments) => comments.find((comment) => comment.id === commentId),
+      (comments, next) =>
+        comments.map((comment) => (comment.id === commentId ? applyReaction(comment, next) : comment)),
+    ),
+  );
+  return (next?: ReactionEmoji | null) => changes.forEach((settle) => settle?.(next));
 }
 
 // ── Comments ──────────────────────────────────────────────────
 
-/** Updates one comment in every comments query that holds it. */
-export function updateCommentEverywhere(commentId: string, updater: (comment: SocialComment) => SocialComment) {
-  queryClient.setQueriesData<SocialComment[]>({ queryKey: socialKeys.commentsRoot }, (comments) => {
-    if (!comments || !comments.some((comment) => comment.id === commentId)) return comments;
-    return comments.map((comment) => (comment.id === commentId ? updater(comment) : comment));
-  });
-}
-
-export function findCachedComment(commentId: string): SocialComment | undefined {
-  for (const [, comments] of queryClient.getQueriesData<SocialComment[]>({ queryKey: socialKeys.commentsRoot })) {
-    const found = comments?.find((comment) => comment.id === commentId);
-    if (found) return found;
+/** A completed thread read supersedes only the count on older post reads. */
+export function setCommentCount(itemType: FeedItemType, itemId: string, count: number) {
+  const key = getFeedItemKey({ item_type: itemType, id: itemId });
+  for (const read of pendingReads) {
+    if (!read.target || read.target === key) read.commentCounts.set(key, count);
   }
-  return undefined;
+  updateFeedItemEverywhere(itemType, itemId, (item) =>
+    item.comment_count === count ? item : { ...item, comment_count: count },
+  );
 }
 
 /** True while a screen shows this item's comments (an enabled observer with data). */
@@ -142,5 +326,9 @@ export function areCommentsShown(itemType: FeedItemType, itemId: string) {
 
 /** Re-reads comments wherever they are shown (web `reloadComments`). */
 export async function reloadComments(itemType: FeedItemType, itemId: string) {
-  await queryClient.refetchQueries({ queryKey: socialKeys.commentsAnyViewer(itemType, itemId), type: 'active' });
+  const queryKey = socialKeys.commentsAnyViewer(itemType, itemId);
+  // Refetch normally cancels an older read, except when the first load has
+  // no cached data. That load predates the new comment.
+  await queryClient.cancelQueries({ queryKey, type: 'active', predicate: (query) => query.state.data === undefined });
+  await queryClient.refetchQueries({ queryKey, type: 'active' });
 }

@@ -6,13 +6,13 @@ Port of the web Social page (`src/pages/SocialPage.tsx`, `src/features/social`).
 
 | Key | Factory | Data |
 |---|---|---|
-| `['social', 'feed', userId ?? null]` | `socialFeedQuery(userId)` | `InfiniteData<SocialFeedItem[], offset>`: pages of 50. `select` flattens it to a deduplicated `SocialFeedItem[]`. |
+| `['social', 'feed', userId ?? null]` | `socialFeedQuery(userId)` | `InfiniteData<FeedPage, offset>` keeps the server's 50-item paging decision across realtime edits. `select` returns a deduplicated `SocialFeedItem[]`. |
 | `['social', 'stories']` | `socialStoriesQuery()` | `SocialStory[]` |
 | `['social', 'item', type, id, userId ?? null]` | `socialItemQuery(type, id, userId)` | `SocialFeedItem \| null` (null means not found or hidden) |
 | `['social', 'comments', type, id, userId ?? null]` | `socialCommentsQuery(type, id, userId)` | `SocialComment[]`. A successful read also writes `comment_count` everywhere. |
 | `['social', 'reactors', postId, couponId, casinoShareId, commentId]` | `reactorsQuery(target)` | `ReactorUser[]` (every emoji at once) |
 
-All factories use `PAGE_DATA_QUERY_OPTIONS`. Use `socialKeys.itemAnyViewer(type, id)` and `socialKeys.commentsAnyViewer(type, id)` as prefixes when matching every viewer.
+The feed keeps cached pages on mount. Its realtime subscription refreshes the first page after connecting, including on reconnect. Other factories use `PAGE_DATA_QUERY_OPTIONS`. Use `socialKeys.itemAnyViewer(type, id)` and `socialKeys.commentsAnyViewer(type, id)` as prefixes when matching every viewer.
 
 ## Cache helpers (`api/cache.ts`)
 
@@ -21,8 +21,8 @@ All factories use `PAGE_DATA_QUERY_OPTIONS`. Use `socialKeys.itemAnyViewer(type,
 - `mergeFeedItem(userId, item, allowInsert)` replaces an item in place, or prepends it when `allowInsert` is true.
 - `getCachedFeedItem(userId, type, id)` and `isFeedItemLoaded(userId, type, id)`.
 - `seedSocialItem(item, userId)` seeds the item query from the feed. The feed card calls it on press-in, so the item page renders immediately.
-- `trimFeedCache(userId)` keeps only the first page (the web caches 50 items).
-- `refreshFeedFirstPage(userId)` merges a fresh first page into the loaded pages after a realtime gap (one request) and resolves with the number of new items.
+- `trimFeedCache(userId)` keeps only the first page before an explicit refresh while online.
+- `refreshFeedFirstPage(userId)` merges the first page in one request and returns the number of new items. From page three, pagination checks the last known row by overlapping it with the next read. A missing row triggers one extra read of the preceding 50 items.
 - `updateCommentEverywhere(commentId, updater)` and `findCachedComment(commentId)`.
 - `areCommentsShown(type, id)` and `reloadComments(type, id)` (refetches the active comment queries).
 

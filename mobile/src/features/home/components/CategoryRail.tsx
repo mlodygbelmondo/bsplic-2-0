@@ -9,6 +9,7 @@ import {
   type ScrollViewInstance,
 } from 'react-native';
 import Animated, { Easing, Keyframe, useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
+import type { CSSTransitionProperties } from 'react-native-reanimated';
 
 import { haptics } from '@/lib/haptics';
 import { alpha, createStyles } from '@/theme';
@@ -34,7 +35,7 @@ const LEAGUE_TABS_ENTER = new Keyframe({
 const TILE_TRANSITION = {
   transitionProperty: ['backgroundColor', 'borderColor', 'boxShadow'],
   transitionDuration: 200,
-};
+} satisfies CSSTransitionProperties;
 const COLOR_TRANSITION = { transitionProperty: 'color', transitionDuration: 200 } as const;
 
 interface ItemLayout {

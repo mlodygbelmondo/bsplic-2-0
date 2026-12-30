@@ -111,6 +111,7 @@ describe('notification unread count reducer', () => {
 
     const afterMarkAll = reduceUnreadCountState(afterReadOne, {
       type: 'mark-all-read',
+      readIds: new Set(['notification-2', 'notification-3']),
     });
 
     expect(afterMarkAll.count).toBe(0);

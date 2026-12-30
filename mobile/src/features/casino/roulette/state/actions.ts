@@ -2,12 +2,14 @@ import { AccessibilityInfo } from 'react-native';
 
 import { authActions, useAuthStore } from '@/features/auth/auth-store';
 import { roundMoney } from '@/lib/money';
+import { isOffline, OFFLINE_WRITE_MESSAGE } from '@/lib/connectivity';
 import { callRpc } from '@/lib/rpc';
 import { toast } from '@/lib/toast';
 import type { RouletteColor } from '@/types/database';
 import { getErrorMessage, isOutcomeUnknown } from '@/lib/errors';
 
 import { casinoHaptics, playCasinoWinChime } from '../../shared/audio';
+import { BetNotSentError } from '../api/roulette';
 import { getRouletteColor, validateRouletteBetInput } from '../lib/roulette';
 import { getRouletteShareContent } from '../lib/rouletteGame';
 import { rouletteSession, useRouletteSession } from './sessionStore';
@@ -33,6 +35,8 @@ export function unregisterRouletteController(controller: RouletteTableController
 
 const balance = () => Number(useAuthStore.getState().profile?.balance ?? 0);
 
+const notSentMessage = (error: BetNotSentError) => (isOffline() ? OFFLINE_WRITE_MESSAGE : error.message);
+
 export async function submitRouletteBet() {
   const controller = activeController;
   if (!controller || rouletteTableStore.getState().isPlacingBet) return;
@@ -51,6 +55,10 @@ export async function submitRouletteBet() {
     toast.success(queuedForNextRound ? 'Zakład czeka na następną rundę!' : 'Zakład przyjęty do wspólnej rundy!');
   } catch (error) {
     casinoHaptics.error();
+    if (error instanceof BetNotSentError) {
+      toast.error(notSentMessage(error));
+      return;
+    }
     if (isOutcomeUnknown(error)) {
       // A timeout or dropped connection may still have placed it: show the table as
       // the server has it and announce a win on this round.
@@ -77,13 +85,16 @@ export async function repeatRouletteBets() {
   }
 
   useRouletteSession.setState({ isRepeating: true });
+  // One guard for all: a pause between the bets skips the rest instead of sending them later.
+  const canSend = controller.writeGuard();
+  let acceptedCount = 0;
   try {
     for (const bet of lastSettled.bets) {
-      const acceptedBet = await controller.placeBet({
-        betType: bet.bet_type,
-        betValue: bet.bet_value,
-        stake: bet.stake,
-      });
+      const acceptedBet = await controller.placeBet(
+        { betType: bet.bet_type, betValue: bet.bet_value, stake: bet.stake },
+        canSend,
+      );
+      acceptedCount += 1;
       if (acceptedBet?.round_id) {
         rouletteSession.trackBetRound(acceptedBet.round_id);
       }
@@ -92,6 +103,14 @@ export async function repeatRouletteBets() {
     toast.success(lastSettled.bets.length === 1 ? 'Zakład powtórzony!' : 'Zakłady powtórzone!');
   } catch (error) {
     casinoHaptics.error();
+    if (error instanceof BetNotSentError) {
+      toast.error(
+        acceptedCount === 0
+          ? notSentMessage(error)
+          : `Przyjęto ${acceptedCount} z ${lastSettled.bets.length} zakładów. Pozostałych nie wysłano.`,
+      );
+      return;
+    }
     // Bets before the failing one were accepted; a dropped connection may have placed that one too.
     toast.error(
       isOutcomeUnknown(error)

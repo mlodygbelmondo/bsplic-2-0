@@ -58,21 +58,43 @@ export async function getRouletteTableSnapshot(
   }
 
   const snapshot: unknown = Array.isArray(data) ? data[0] : data;
+  if (!isTableSnapshot(snapshot)) {
+    throw new Error('Nie udało się pobrać stanu stołu ruletki');
+  }
   return normalizeRouletteTableSnapshot(snapshot);
+}
+
+/** An empty table says so (`current_round: null`); an answer without a readable round is not one. */
+function isTableSnapshot(snapshot: unknown): boolean {
+  if (!snapshot || typeof snapshot !== 'object' || !('current_round' in snapshot)) return false;
+  return snapshot.current_round === null || normalizeRouletteRound(snapshot.current_round) !== null;
+}
+
+/** The bet never left the device, so it was certainly not placed. */
+export class BetNotSentError extends Error {
+  constructor() {
+    super('Stół ruletki jest teraz synchronizowany. Spróbuj ponownie za chwilę.');
+  }
 }
 
 /**
  * Places one bet under a fresh request id. A lost response is retried once at
  * once: the server returns the bet the first call created instead of
- * charging twice.
+ * charging twice. The server picks the round, so `canSend` is asked before
+ * every request: a bet or a retry must not land in a round the player did not see.
  */
-export async function placeRouletteBet({
-  userId,
-  betType,
-  betValue,
-  stake,
-  tableKey = ROULETTE_TABLE_KEY,
-}: PlaceRouletteBetParams): Promise<RouletteBetRecord> {
+export async function placeRouletteBet(
+  { userId, betType, betValue, stake, tableKey = ROULETTE_TABLE_KEY }: PlaceRouletteBetParams,
+  canSend: () => boolean,
+): Promise<RouletteBetRecord> {
+  // supabase-js refreshes an expiring session before it sends, which can take
+  // seconds on a bad connection: have that done first, then ask.
+  const ready = async () => {
+    await supabase.auth.getSession();
+    return canSend();
+  };
+  if (!(await ready())) throw new BetNotSentError();
+
   const send = () =>
     supabase.rpc('place_roulette_table_bet', {
       p_table_key: tableKey,
@@ -84,7 +106,7 @@ export async function placeRouletteBet({
     });
   const requestId = randomUUID();
   let { data, error } = await send();
-  if (error && isOutcomeUnknown(error)) ({ data, error } = await send());
+  if (error && isOutcomeUnknown(error) && (await ready())) ({ data, error } = await send());
 
   if (error) {
     throw new Error(error.message || 'Nie udało się przyjąć zakładu');

@@ -32,6 +32,7 @@ export const MyBetsStrip = memo(function MyBetsStrip() {
   const liveBets = useRouletteTable(useShallow((state) => state.activeBets.filter((bet) => bet.is_win === null)));
   const lastSettled = useRouletteSession((state) => state.lastSettled);
   const isRepeating = useRouletteSession((state) => state.isRepeating);
+  const roundIsStale = useRouletteTable((state) => state.roundIsStale);
 
   const settledBets = lastSettled?.bets ?? [];
   const mode = liveBets.length > 0 ? 'live' : settledBets.length > 0 ? 'result' : null;
@@ -91,11 +92,12 @@ export const MyBetsStrip = memo(function MyBetsStrip() {
             accessibilityRole="button"
             accessibilityLabel={getRepeatBetsLabel(settledBets.length, isRepeating)}
             accessibilityHint={offline ? OFFLINE_WRITE_MESSAGE : undefined}
-            accessibilityState={{ disabled: isRepeating || offline, busy: isRepeating }}
-            disabled={isRepeating}
+            accessibilityState={{ disabled: isRepeating || roundIsStale || offline, busy: isRepeating }}
+            // Offline it stays pressable to say why it does nothing.
+            disabled={isRepeating || (roundIsStale && !offline)}
             onPress={onRepeat}
             hitSlop={{ top: 10, bottom: 10 }}
-            style={[styles.repeat, (isRepeating || offline) && styles.disabled]}
+            style={[styles.repeat, (isRepeating || roundIsStale || offline) && styles.disabled]}
           >
             <RotateCcw size={12} color={tw.amber200} />
             <Text weight="700" style={styles.repeatText}>

@@ -25,6 +25,12 @@ export interface RouletteTableState {
   /** The player's bets in the newest settled round. */
   lastSettledBets: RouletteBetRecord[];
   isLoading: boolean;
+  /**
+   * The table was not read since it opened or was paused (offline, background,
+   * another tab): the round is unknown, so none is shown and nothing is bet or
+   * advanced until a fresh read. A failed read does not count.
+   */
+  roundIsStale: boolean;
   isRefreshing: boolean;
   isPlacingBet: boolean;
   tableMessage: string | null;
@@ -39,6 +45,7 @@ export function createInitialTableState(history?: RouletteHistory | null): Roule
     roundParticipants: [],
     lastSettledBets: [],
     isLoading: true,
+    roundIsStale: true,
     isRefreshing: false,
     isPlacingBet: false,
     tableMessage: null,
@@ -51,5 +58,6 @@ export function useRouletteTable<T>(selector: (state: RouletteTableState) => T):
   return useStore(rouletteTableStore, selector);
 }
 
-/** Web `isIdle`: the first snapshot arrived and no round is waiting or spinning. */
-export const selectIsIdle = (state: RouletteTableState) => !state.isLoading && !state.currentRound;
+/** Web `isIdle`: the server was read and no round is waiting or spinning. */
+export const selectIsIdle = (state: RouletteTableState) =>
+  !state.isLoading && !state.roundIsStale && !state.currentRound;
