@@ -3,37 +3,14 @@ import { StatusBar } from 'expo-status-bar';
 import { useEffect, type ReactNode } from 'react';
 import { Platform, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 import { FullWindowOverlay } from 'react-native-screens';
-import { create } from 'zustand';
 
 import { holdBoot } from '@/features/boot/boot-store';
-import { subscribeOffline } from '@/lib/connectivity';
-import { env } from '@/lib/env';
 import { useAppActive } from '@/lib/focus';
 import { kv } from '@/lib/storage';
-import { createMaintenanceModeChecker, MAINTENANCE_CHECK_INTERVAL_MS, MAINTENANCE_STATUS_PATH } from './maintenance';
+import { LAST_STATE_KEY, refreshMaintenanceMode, useMaintenanceStore, watchMaintenanceMode } from './maintenance-store';
 
 /** The first check may keep the boot overlay up this long, never longer. */
 const BOOT_HOLD_MAX_MS = 3000;
-
-const checkMaintenanceMode = createMaintenanceModeChecker({
-  endpoint: `${env.webUrl}${MAINTENANCE_STATUS_PATH}`,
-});
-
-/** Last answer, so a cold start only waits for the check when maintenance was on. */
-const LAST_STATE_KEY = 'bsplic.maintenance.active';
-
-// Starts off: only a live answer turns the page on, so a failed check never locks anyone out.
-const useMaintenanceStore = create<{ active: boolean }>(() => ({ active: false }));
-
-async function refreshMaintenanceMode() {
-  const maintenanceMode = await checkMaintenanceMode();
-  // `null` = failed or overlapping check: keep the current state (fail open).
-  if (maintenanceMode === null) return;
-  kv.set(LAST_STATE_KEY, maintenanceMode);
-  if (maintenanceMode !== useMaintenanceStore.getState().active) {
-    useMaintenanceStore.setState({ active: maintenanceMode });
-  }
-}
 
 /**
  * Web maintenance mode (Edge rewrite to `/maintenance.html` plus a client
@@ -67,17 +44,7 @@ export function MaintenanceGate() {
   }, []);
 
   useEffect(() => {
-    if (!appActive) return;
-    // Foreground recheck (the launch check above dedupes this first call).
-    void refreshMaintenanceMode();
-    const intervalId = setInterval(() => void refreshMaintenanceMode(), MAINTENANCE_CHECK_INTERVAL_MS);
-    const unsubscribe = subscribeOffline((offline) => {
-      if (!offline) void refreshMaintenanceMode();
-    });
-    return () => {
-      clearInterval(intervalId);
-      unsubscribe();
-    };
+    if (appActive) return watchMaintenanceMode();
   }, [appActive]);
 
   if (!active) return null;

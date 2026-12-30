@@ -2,6 +2,7 @@ import { router, useNavigation } from 'expo-router';
 import { useEffect, useRef, useState, type ComponentRef } from 'react';
 import { TextInput, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useStore } from 'zustand';
 
 import { useProfile, useUserId } from '@/features/auth/auth-store';
 import { OFFLINE_WRITE_MESSAGE, useIsOffline } from '@/lib/connectivity';
@@ -20,14 +21,10 @@ import { ComposerAvatar } from './ComposerAvatar';
 import { AddPhotoButton, CharacterCounter, PublishButton } from './ComposerControls';
 import { ComposerHeader } from './ComposerHeader';
 import { ImagePreview } from './ImagePreview';
-import { postDraftActions, usePostDraftStore } from './postDraftStore';
+import { postDraftActions } from './postDraftStore';
 
 /** Web sheet editor focuses the textarea 120 ms after opening. */
 const FOCUS_DELAY_MS = 120;
-
-const close = () => {
-  if (router.canGoBack()) router.back();
-};
 
 /**
  * `/sheets/compose-post`: the web phone post sheet (`ComposerEditor
@@ -41,10 +38,12 @@ export function PostComposerSheet() {
   const userId = useUserId();
   const profile = useProfile();
   const offline = useIsOffline();
-  const content = usePostDraftStore((state) => state.content);
-  const image = usePostDraftStore((state) => state.image);
-  const submitting = usePostDraftStore((state) => state.submitting);
-  const [picking, setPicking] = useState(false);
+  const { draft, sending } = useStore(postDraftActions.store);
+  const { content, image } = draft;
+  const submitting = sending !== null;
+  const [selection, setSelection] = useState<AbortSignal | null>(null);
+  const picking = selection !== null && !selection.aborted;
+  const picker = useRef<AbortController | null>(null);
   const [caretPosition, setCaretPosition] = useState(content.length);
   const inputRef = useRef<ComponentRef<typeof TextInput>>(null);
   const username = profile?.username ?? undefined;
@@ -57,45 +56,57 @@ export function PostComposerSheet() {
 
   const disabled = offline;
   const trimmed = content.trim();
-  const canSubmit = (trimmed.length > 0 || image !== null) && trimmed.length <= SOCIAL_TEXT_MAX_LENGTH && !submitting && !disabled;
+  const canSubmit =
+    (trimmed.length > 0 || image !== null) && trimmed.length <= SOCIAL_TEXT_MAX_LENGTH && !submitting && !disabled;
 
   useEffect(() => {
     const timeout = setTimeout(() => inputRef.current?.focus(), FOCUS_DELAY_MS);
-    return () => clearTimeout(timeout);
+    return () => {
+      clearTimeout(timeout);
+      picker.current?.abort();
+      picker.current = null;
+    };
   }, []);
 
+  const close = () => {
+    if (!router.canGoBack()) return;
+    picker.current?.abort();
+    router.back();
+  };
+
   const handleSubmit = async () => {
-    if (!canSubmit || usePostDraftStore.getState().submitting) return;
-    postDraftActions.setSubmitting(true);
+    if (!canSubmit) return;
     try {
-      const submit = postDraftActions.getSubmitHandler() ?? publishPost;
-      await submit(trimmed, image ?? undefined);
+      const onSubmit = postDraftActions.getSubmitHandler() ?? publishPost;
+      const published = await postDraftActions.submit(onSubmit);
+      if (!published) return;
       haptics.success();
-      // The sheet may have been dismissed (and reopened with a new draft) during a slow upload.
-      const draft = usePostDraftStore.getState();
-      if (draft.content === content && draft.image === image) postDraftActions.reset();
       if (navigation.isFocused()) close();
     } catch (error) {
       // The web leaves this unhandled; native keeps the draft and says why.
       haptics.error();
       toast.error(getErrorMessage(error, 'Nie udało się opublikować posta'));
-    } finally {
-      postDraftActions.setSubmitting(false);
     }
   };
 
   const handlePickImage = async () => {
-    if (picking) return;
-    setPicking(true);
+    if (picker.current && !picker.current.signal.aborted) return;
+    const request = postDraftActions.beginImagePick();
+    picker.current = request;
+    setSelection(request.signal);
     try {
       const next = await attachSocialImage({
         current: image,
         tooManyMessage: 'Możesz dodać maksymalnie jedno zdjęcie do posta',
         announceSuccess: true,
+        signal: request.signal,
       });
-      if (next) postDraftActions.setImage(next);
+      if (next && !request.signal.aborted) postDraftActions.setImage(next);
     } finally {
-      setPicking(false);
+      if (picker.current === request) {
+        picker.current = null;
+        setSelection(null);
+      }
     }
   };
 
@@ -145,12 +156,14 @@ export function PostComposerSheet() {
             image={image}
             onRemove={() => {
               // The draft in flight must match the published one, so it resets on success.
-              if (!usePostDraftStore.getState().submitting) postDraftActions.setImage(null);
+              if (!postDraftActions.store.getState().sending) postDraftActions.setImage(null);
             }}
           />
         ) : null}
 
-        {activeMention ? <MentionSuggestions loading={loading} users={suggestions} onSelect={handleMentionSelect} /> : null}
+        {activeMention ? (
+          <MentionSuggestions loading={loading} users={suggestions} onSelect={handleMentionSelect} />
+        ) : null}
 
         <View style={styles.footer}>
           <AddPhotoButton

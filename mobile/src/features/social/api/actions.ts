@@ -1,4 +1,4 @@
-import { onlineManager } from '@tanstack/react-query';
+import { hashKey, onlineManager } from '@tanstack/react-query';
 
 import { useAuthStore } from '@/features/auth/auth-store';
 import { couponActions } from '@/features/coupon/coupon-store';
@@ -10,27 +10,18 @@ import type { FeedItemType, ReactionEmoji, SocialFeedItem } from '@/types/databa
 import { buildSocialContent } from '../lib/content';
 import { buildCouponItemsFromSocial, getCopyableBetIds } from '../lib/copyCoupon';
 import { mentionsEniu } from '../lib/eniu';
-import { applyReaction, predictToggledReaction } from '../lib/feedReactions';
-import { getSocialItemCommentsTarget } from '../lib/routes';
+import { getSocialItemCommentsTarget, type ReactorsTarget } from '../lib/routes';
 import { formatEventsCount } from '../lib/socialFormatters';
 import { uploadSocialImage, type SocialImageAttachment } from '../images';
 import {
-  findCachedComment,
-  getCachedFeedItem,
   reloadComments,
+  stageCommentReaction,
+  stageItemReaction,
   trimFeedCache,
-  updateCommentEverywhere,
   updateFeedItemEverywhere,
 } from './cache';
 import { socialKeys } from './keys';
-import {
-  addComment,
-  createPost,
-  createSocialStory,
-  fetchBetsByIds,
-  respondAsEniu,
-  toggleReaction,
-} from './social';
+import { addComment, createPost, createSocialStory, fetchBetsByIds, respondAsEniu, toggleReaction } from './social';
 
 /**
  * Social writes shared by the feed, the item page, the comment thread and the
@@ -47,76 +38,49 @@ function assertOnline() {
 // ── Reactions ─────────────────────────────────────────────────
 
 const pendingReactions = new Set<string>();
+type SettleReaction = (next?: ReactionEmoji | null) => void;
 
-/**
- * Optimistic reaction toggle on a feed item: the counts move at once, the
- * server answer reconciles them, an error rolls them back. Taps are ignored
- * while the previous toggle for the same target is in flight.
- */
-export async function toggleItemReaction(itemType: FeedItemType, itemId: string, emoji: ReactionEmoji) {
+/** Only repeated taps by the same viewer on the same target share a lock. */
+async function toggleViewerReaction(
+  target: ReactorsTarget,
+  emoji: ReactionEmoji,
+  stage: (userId: string) => SettleReaction,
+) {
   const userId = viewerId();
   if (!userId) return;
   if (!onlineManager.isOnline()) {
     toast.error(OFFLINE_WRITE_MESSAGE);
     return;
   }
-  const key = `item:${itemType}:${itemId}`;
+  const reactors = socialKeys.reactors(target);
+  const key = hashKey([userId, ...reactors]);
   if (pendingReactions.has(key)) return;
   pendingReactions.add(key);
 
-  const snapshot = getCachedFeedItem(userId, itemType, itemId);
-  const optimistic = predictToggledReaction(snapshot?.my_reaction ?? null, emoji);
-  const original = snapshot?.my_reaction ?? null;
-  const moveFrom = (from: ReactionEmoji | null, to: ReactionEmoji | null) =>
-    updateFeedItemEverywhere(itemType, itemId, (item) =>
-      item.my_reaction === from && from !== to ? applyReaction(item, to) : item,
-    );
-
-  moveFrom(original, optimistic);
-  const target = getSocialItemCommentsTarget(itemType, itemId);
+  let settle: SettleReaction | undefined;
   try {
+    settle = stage(userId);
     const next = await toggleReaction({ userId, emoji, ...target });
-    moveFrom(optimistic, next);
-    // The cached "who reacted" list no longer matches.
-    queryClient.removeQueries({ queryKey: socialKeys.reactors(target) });
+    if (viewerId() !== userId) return;
+    settle(next);
+    queryClient.removeQueries({ queryKey: reactors });
   } catch (error) {
-    moveFrom(optimistic, original);
+    if (viewerId() !== userId) return;
+    settle?.();
     toast.error(getErrorMessage(error, 'Nie udało się zapisać reakcji'));
   } finally {
     pendingReactions.delete(key);
   }
 }
 
-/** Same as `toggleItemReaction`, for a comment in any cached comment list. */
-export async function toggleCommentReaction(commentId: string, emoji: ReactionEmoji) {
-  const userId = viewerId();
-  if (!userId) return;
-  if (!onlineManager.isOnline()) {
-    toast.error(OFFLINE_WRITE_MESSAGE);
-    return;
-  }
-  const key = `comment:${commentId}`;
-  if (pendingReactions.has(key)) return;
-  pendingReactions.add(key);
+export function toggleItemReaction(itemType: FeedItemType, itemId: string, emoji: ReactionEmoji) {
+  return toggleViewerReaction(getSocialItemCommentsTarget(itemType, itemId), emoji, (userId) =>
+    stageItemReaction(userId, itemType, itemId, emoji),
+  );
+}
 
-  const original = findCachedComment(commentId)?.my_reaction ?? null;
-  const optimistic = predictToggledReaction(original, emoji);
-  const moveFrom = (from: ReactionEmoji | null, to: ReactionEmoji | null) =>
-    updateCommentEverywhere(commentId, (comment) =>
-      comment.my_reaction === from && from !== to ? applyReaction(comment, to) : comment,
-    );
-
-  moveFrom(original, optimistic);
-  try {
-    const next = await toggleReaction({ userId, emoji, commentId });
-    moveFrom(optimistic, next);
-    queryClient.removeQueries({ queryKey: socialKeys.reactors({ commentId }) });
-  } catch (error) {
-    moveFrom(optimistic, original);
-    toast.error(getErrorMessage(error, 'Nie udało się zapisać reakcji'));
-  } finally {
-    pendingReactions.delete(key);
-  }
+export function toggleCommentReaction(commentId: string, emoji: ReactionEmoji) {
+  return toggleViewerReaction({ commentId }, emoji, (userId) => stageCommentReaction(userId, commentId, emoji));
 }
 
 // ── Coupon copy ───────────────────────────────────────────────
@@ -214,12 +178,24 @@ export async function publishPost(content: string, image?: SocialImageAttachment
   const userId = viewerId();
   if (!userId) return;
   assertOnline();
-  const imagePath = image ? await uploadSocialImage(userId, image) : undefined;
-  const postId = await createPost(userId, buildSocialContent(content, imagePath));
-  trimFeedCache(userId);
-  await queryClient.refetchQueries({ queryKey: socialKeys.feed(userId) });
-  triggerEniuBotReply('post', postId, content, () => reloadComments('post', postId));
-  toast.success('Post opublikowany');
+  // A return to the same account must not revive the previous session's publish.
+  let active = true;
+  const unsubscribe = useAuthStore.subscribe((state) => {
+    if (state.user?.id !== userId) active = false;
+  });
+  try {
+    const imagePath = image ? await uploadSocialImage(userId, image) : undefined;
+    if (!active) return;
+    const postId = await createPost(userId, buildSocialContent(content, imagePath));
+    if (!active) return;
+    trimFeedCache(userId);
+    await queryClient.refetchQueries({ queryKey: socialKeys.feed(userId) });
+    if (!active) return;
+    triggerEniuBotReply('post', postId, content, () => reloadComments('post', postId));
+    toast.success('Post opublikowany');
+  } finally {
+    unsubscribe();
+  }
 }
 
 /** Publishes a story (web `handleCreateStory`): upload, create, reload stories, toast. Throws on failure. */

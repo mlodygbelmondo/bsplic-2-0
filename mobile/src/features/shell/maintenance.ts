@@ -6,14 +6,13 @@
  */
 
 export const MAINTENANCE_CHECK_INTERVAL_MS = 30_000;
-export const MAINTENANCE_STATUS_PATH = '/api/maintenance';
 const REQUEST_TIMEOUT_MS = 8_000;
 
 interface MaintenanceStatusResponse {
   maintenanceMode?: unknown;
 }
 
-type Fetcher = (input: string, init?: RequestInit) => Promise<Response>;
+type Fetcher = (input: string, init?: RequestInit) => Promise<Pick<Response, 'ok' | 'json'>>;
 
 interface FetchMaintenanceModeOptions {
   endpoint: string;
@@ -53,25 +52,25 @@ export function createMaintenanceModeChecker({
   fetcher,
   timeoutMs = REQUEST_TIMEOUT_MS,
 }: MaintenanceCheckerOptions) {
-  let checking = false;
+  let pending: AbortController | null = null;
 
-  return async (): Promise<boolean | null> => {
-    if (checking) {
-      return null;
-    }
-
-    checking = true;
+  return async (reconnected = false): Promise<boolean | null> => {
+    if (pending && !reconnected) return null;
+    // The old request may still be unwinding when the new link is ready.
+    pending?.abort();
     const controller = new AbortController();
+    pending = controller;
     const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
-      return await fetchMaintenanceMode({ endpoint, fetcher, signal: controller.signal });
+      const mode = await fetchMaintenanceMode({ endpoint, fetcher, signal: controller.signal });
+      return controller.signal.aborted ? null : mode;
     } catch {
       // Fail open: transient network/config errors keep the app usable.
       return null;
     } finally {
       clearTimeout(timeoutId);
-      checking = false;
+      if (pending === controller) pending = null;
     }
   };
 }

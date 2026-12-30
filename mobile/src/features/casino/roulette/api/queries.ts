@@ -25,19 +25,3 @@ export const rouletteHistoryQuery = () =>
     },
     ...PAGE_DATA_QUERY_OPTIONS,
   });
-
-/**
- * Live table snapshot. The `roulette-live` root is never persisted; the hub
- * prefetches it on press-in so the table's first read can reuse a response
- * that is at most a couple of seconds old. Every later read bypasses it.
- */
-export const LIVE_SNAPSHOT_MAX_AGE_MS = 2_000;
-
-export const rouletteLiveSnapshotQuery = () =>
-  queryOptions({
-    queryKey: ['roulette-live', 'snapshot'],
-    queryFn: () => getRouletteTableSnapshot(),
-    staleTime: LIVE_SNAPSHOT_MAX_AGE_MS,
-    gcTime: 30_000,
-    retry: false,
-  });

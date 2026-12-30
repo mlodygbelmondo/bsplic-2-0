@@ -1,6 +1,6 @@
 import { AlertTriangle } from 'lucide-react-native';
 import { Pressable, View, type LayoutChangeEvent } from 'react-native';
-import Animated from 'react-native-reanimated';
+import Animated, { type CSSTransitionProperties } from 'react-native-reanimated';
 
 import { OFFLINE_WRITE_MESSAGE } from '@/lib/connectivity';
 import { haptics } from '@/lib/haptics';
@@ -31,7 +31,7 @@ interface CouponFooterProps {
 const PRESET_TRANSITION = {
   transitionProperty: ['transform', 'backgroundColor'],
   transitionDuration: 200,
-};
+} satisfies CSSTransitionProperties;
 
 /** Web coupon footer: potential win, AKO stake and presets, notices and `Obstaw`. */
 export function CouponFooter({

@@ -1,6 +1,7 @@
 import { useInfiniteQuery } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 
+import { useIsOffline } from '@/lib/connectivity';
 import { getErrorMessage } from '@/lib/errors';
 import { toast } from '@/lib/toast';
 import { trimFeedCache } from '../api/cache';
@@ -15,25 +16,21 @@ async function refetchFirstPage(userId: string | null, refetch: () => Promise<{ 
 
 /**
  * Feed paging for the Social tab (web `SocialPage` `loadFeed`/`loadMoreFeed`).
- * Like the web, only the first 50 items are cached between visits: the cache
- * is trimmed before the query mounts, so the background refresh is one read.
+ * Keep persisted pages readable until the realtime subscription catches up.
  */
 export function useSocialFeed(userId: string | null, filter: FeedFilter) {
-  useState(() => {
-    trimFeedCache(userId);
-    return null;
-  });
+  const offline = useIsOffline();
   const query = useInfiniteQuery(socialFeedQuery(userId));
   const [refreshing, setRefreshing] = useState(false);
 
   const items = query.data;
   const filteredItems = items ? filterFeedItems(items, filter) : undefined;
   const hasMore = query.hasNextPage;
-  const busy = query.isFetching;
+  const busy = offline || query.fetchStatus !== 'idle';
 
   const loadMore = () => {
     if (!hasMore || busy || !items) return;
-    void query.fetchNextPage().then((result) => {
+    void query.fetchNextPage({ cancelRefetch: false }).then((result) => {
       if (result.isFetchNextPageError) {
         toast.error(getErrorMessage(result.error, 'Nie udało się załadować kolejnych wpisów'));
       }
@@ -45,7 +42,7 @@ export function useSocialFeed(userId: string | null, filter: FeedFilter) {
   const shouldAutoLoad = filteredEmpty && hasMore && !busy && !query.isFetchNextPageError;
   const { fetchNextPage } = query;
   useEffect(() => {
-    if (shouldAutoLoad) void fetchNextPage();
+    if (shouldAutoLoad) void fetchNextPage({ cancelRefetch: false });
   }, [shouldAutoLoad, fetchNextPage]);
 
   const refresh = () => {

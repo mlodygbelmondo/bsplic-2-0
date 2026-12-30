@@ -1,6 +1,7 @@
 import { ImagePlus, Send } from 'lucide-react-native';
-import { useRef, useState, type ComponentRef, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ComponentRef, type ReactNode } from 'react';
 import { Pressable, TextInput, View } from 'react-native';
+import { useStore } from 'zustand';
 
 import { getErrorMessage } from '@/lib/errors';
 import { haptics } from '@/lib/haptics';
@@ -9,17 +10,17 @@ import { createStyles } from '@/theme';
 import { Text } from '@/ui';
 import { social } from '../components/socialColors';
 import { attachSocialImage, SOCIAL_TEXT_MAX_LENGTH } from '../compose/attachImage';
+import { createComposerDraft, type SubmitDraft } from '../compose/composerDraft';
 import { ImagePreview } from '../compose/ImagePreview';
-import type { SocialImageAttachment } from '../images';
 import { applyMention } from '../mentions/mentions';
 import { MentionSuggestions } from '../mentions/MentionSuggestions';
 import { useMentionAutocomplete } from '../mentions/useMentionAutocomplete';
 
 interface CommentInputProps {
-  onSubmit: (content: string, image?: SocialImageAttachment) => Promise<void>;
+  onSubmit: SubmitDraft;
   disabled?: boolean;
   placeholder?: string;
-  onCancel?: () => void;
+  onDismiss?: () => void;
   currentUserId?: string;
   autoFocus?: boolean;
 }
@@ -29,35 +30,54 @@ interface CommentInputProps {
  * replies, cancel; mention suggestions and the photo preview below. A failed
  * send keeps the draft.
  */
-export function CommentInput({ onSubmit, disabled, placeholder, onCancel, currentUserId, autoFocus }: CommentInputProps) {
+export function CommentInput({
+  onSubmit,
+  disabled,
+  placeholder,
+  onDismiss,
+  currentUserId,
+  autoFocus,
+}: CommentInputProps) {
   const styles = useStyles();
-  const [content, setContent] = useState('');
-  const [image, setImage] = useState<SocialImageAttachment | null>(null);
-  const [submitting, setSubmitting] = useState(false);
+  const [composer] = useState(createComposerDraft);
+  const { draft, sending } = useStore(composer.store);
+  const { content, image } = draft;
+  const { setContent, setImage } = composer;
+  const submitting = sending !== null;
   const [picking, setPicking] = useState(false);
   const [caretPosition, setCaretPosition] = useState(0);
   const inputRef = useRef<ComponentRef<typeof TextInput>>(null);
   const label = placeholder ?? 'Napisz komentarz...';
 
-  const { activeMention, suggestions, loading } = useMentionAutocomplete({ value: content, caretPosition, currentUserId });
+  // A cancelled reply can be reopened while the previous write is still pending.
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  const { activeMention, suggestions, loading } = useMentionAutocomplete({
+    value: content,
+    caretPosition,
+    currentUserId,
+  });
 
   const trimmed = content.trim();
   const sendDisabled = (!trimmed && !image) || submitting || Boolean(disabled);
 
   const handleSubmit = async () => {
-    if ((!trimmed && !image) || submitting || disabled) return;
-    setSubmitting(true);
+    if (sendDisabled) return;
     try {
-      await onSubmit(trimmed, image ?? undefined);
-      setContent('');
+      const submitted = await composer.submit(onSubmit);
+      if (!submitted || !mounted.current) return;
       setCaretPosition(0);
-      setImage(null);
+      onDismiss?.();
     } catch (error) {
       // The web leaves this unhandled; native keeps the draft and says why.
       haptics.error();
       toast.error(getErrorMessage(error, 'Nie udało się dodać komentarza'));
-    } finally {
-      setSubmitting(false);
     }
   };
 
@@ -117,14 +137,16 @@ export function CommentInput({ onSubmit, disabled, placeholder, onCancel, curren
         <IconButton label="Wyślij komentarz" disabled={sendDisabled} onPress={() => void handleSubmit()}>
           <Send size={14} color={social.foreground} />
         </IconButton>
-        {onCancel ? (
-          <IconButton label="Anuluj odpowiedź" onPress={onCancel}>
+        {onDismiss ? (
+          <IconButton label="Anuluj odpowiedź" onPress={onDismiss}>
             <Text style={styles.cancel}>✕</Text>
           </IconButton>
         ) : null}
       </View>
       {image ? <ImagePreview image={image} onRemove={() => setImage(null)} /> : null}
-      {activeMention ? <MentionSuggestions loading={loading} users={suggestions} onSelect={handleMentionSelect} /> : null}
+      {activeMention ? (
+        <MentionSuggestions loading={loading} users={suggestions} onSelect={handleMentionSelect} />
+      ) : null}
     </View>
   );
 }

@@ -11,7 +11,6 @@ import { queryClient } from '@/lib/query-client';
 import { createStyles } from '@/theme';
 import { PressScale, Text } from '@/ui';
 
-import { rouletteLiveSnapshotQuery } from '../roulette/api/queries';
 import { loadRouletteWheelImage } from '../roulette/components/wheelImage';
 import { CasinoShell } from '../shared/CasinoShell';
 import { casinoImages } from '../shared/casinoImages';
@@ -31,10 +30,12 @@ const TABLE_GAMES = [
   { id: 'blackjack', title: 'Blackjack', image: casinoImages.blackjackCover, href: '/casino/blackjack' },
 ] as const;
 
-/** Warms the game's first data while the finger is still down, so the screen opens filled in. */
+/**
+ * Warms the game while the finger is still down, so the screen opens filled in.
+ * The live roulette round is left out: the table always reads it itself.
+ */
 function prefetchGame(id: 'roulette' | 'blackjack' | SlotGameId) {
   if (id === 'roulette') {
-    void queryClient.prefetchQuery(rouletteLiveSnapshotQuery());
     void loadRouletteWheelImage();
     return;
   }

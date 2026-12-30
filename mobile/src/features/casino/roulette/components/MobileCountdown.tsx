@@ -22,6 +22,7 @@ function secondsLeft(targetMs: number | null): number {
 export const MobileCountdown = memo(function MobileCountdown() {
   const styles = useStyles();
   const isIdle = useRouletteTable(selectIsIdle);
+  const roundIsStale = useRouletteTable((state) => state.roundIsStale);
   const phase = useRouletteTable((state) => state.currentRound?.phase ?? 'waiting');
   const roundNumber = useRouletteTable((state) => state.currentRound?.round_number ?? null);
   const targetMs = useRouletteTable((state) =>
@@ -41,7 +42,7 @@ export const MobileCountdown = memo(function MobileCountdown() {
   }, [targetMs, active]);
 
   const label = isIdle ? 'Czeka na zakład' : phase === 'spinning' ? 'Wynik za' : 'Spin za';
-  const countdown = isIdle ? '--:--' : formatRouletteCountdown(seconds * 1000);
+  const countdown = isIdle || roundIsStale ? '--:--' : formatRouletteCountdown(seconds * 1000);
   const round = roundNumber !== null ? `#${roundNumber}` : '#--';
 
   return (

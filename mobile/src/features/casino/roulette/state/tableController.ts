@@ -4,7 +4,7 @@ import type { RouletteBetRecord, RouletteBetType } from '@/types/database';
 import { getErrorMessage } from '@/lib/errors';
 
 import type { PlaceRouletteBetParams, RouletteTableSnapshot } from '../api/roulette';
-import { getRouletteCountdownTargetMs, getRouletteNextSyncDelayMs } from '../lib/roulette';
+import { getRouletteCountdownTargetMs, getRouletteNextSyncDelayMs, ROULETTE_SYNC_FALLBACK_MS } from '../lib/roulette';
 import { upsertLocalRoundParticipant } from '../lib/rouletteGame';
 import type { RouletteTableState } from './tableStore';
 
@@ -12,15 +12,14 @@ import type { RouletteTableState } from './tableStore';
  * Sync engine of the shared roulette table: a framework-free port of the web
  * `useRouletteTable` hook (snapshot de-duplication, fresh reads after writes,
  * adaptive polling, client-side round advance, resume on foreground). The
- * screen drives it with `setActive` (focused and app in the foreground) and
- * realtime events; React components read the store it writes.
+ * screen drives it with `setActive` (focused, app in the foreground and online)
+ * and realtime events; React components read the store it writes.
  */
 
 export interface RouletteTableApi {
   getSnapshot: () => Promise<RouletteTableSnapshot>;
-  /** First read after mount; may reuse a just-prefetched snapshot. Defaults to `getSnapshot`. */
-  getInitialSnapshot?: () => Promise<RouletteTableSnapshot>;
-  placeBet: (params: PlaceRouletteBetParams) => Promise<RouletteBetRecord>;
+  /** Asks `canSend` before every request it sends. */
+  placeBet: (params: PlaceRouletteBetParams, canSend: () => boolean) => Promise<RouletteBetRecord>;
   advance: () => Promise<void>;
 }
 
@@ -40,9 +39,11 @@ export interface RouletteTableControllerDeps {
   api: RouletteTableApi;
   identity: () => RouletteIdentity;
   refreshProfile: () => Promise<void>;
+  /** Read right before a write: `setActive` follows a lost connection a moment later. */
+  isOffline: () => boolean;
   /** After the server accepted a bet (optimistic balance). */
   onBetAccepted?: (bet: RouletteBetRecord) => void;
-  /** Every fresh snapshot (cache writes). */
+  /** Every applied snapshot (history cache writes); its live round may already be old. */
   onSnapshot?: (snapshot: RouletteTableSnapshot) => void;
   now?: () => number;
   timers?: Timers;
@@ -60,7 +61,13 @@ export interface RouletteTableController {
   syncSnapshot: (withSpinner?: boolean) => Promise<void>;
   syncFreshSnapshot: () => Promise<void>;
   syncRoundState: () => Promise<void>;
-  placeBet: (input: PlaceBetInput) => Promise<RouletteBetRecord>;
+  /**
+   * Whether the table may still be written to: read, online and not paused since
+   * this call. Several bets placed together share one guard, so a pause ends them all.
+   */
+  writeGuard: () => () => boolean;
+  /** Rejects with `BetNotSentError` when the guard closed before the bet was sent. */
+  placeBet: (input: PlaceBetInput, canSend?: () => boolean) => Promise<RouletteBetRecord>;
   dispose: () => void;
 }
 
@@ -82,6 +89,7 @@ export function createRouletteTableController({
   api,
   identity,
   refreshProfile,
+  isOffline,
   onBetAccepted,
   onSnapshot,
   now = Date.now,
@@ -89,9 +97,10 @@ export function createRouletteTableController({
   warn = (message, error) => console.warn(message, error),
 }: RouletteTableControllerDeps): RouletteTableController {
   let disposed = false;
-  let started = false;
-  let active = false;
-  let initialReadPending = true;
+  /** Null until the first `setActive`. */
+  let active: boolean | null = null;
+  /** Counts pauses and resumes; work started before the latest one no longer drives the round. */
+  let epoch = 0;
   let nextSyncTimer: ReturnType<typeof setTimeout> | null = null;
   let snapshotPromise: Promise<void> | null = null;
   let roundStatePromise: Promise<void> | null = null;
@@ -104,6 +113,11 @@ export function createRouletteTableController({
     if (!disposed) store.setState(patch);
   };
 
+  const writeGuard = () => {
+    const openedIn = epoch;
+    return () => openedIn === epoch && active === true && !store.getState().roundIsStale && !isOffline();
+  };
+
   const syncSnapshot = (withSpinner = false): Promise<void> => {
     if (snapshotPromise) {
       return snapshotPromise;
@@ -113,22 +127,27 @@ export function createRouletteTableController({
       setState({ isRefreshing: true });
     }
 
-    const read = initialReadPending && api.getInitialSnapshot ? api.getInitialSnapshot : api.getSnapshot;
-    initialReadPending = false;
+    const startedIn = epoch;
 
     const promise = (async () => {
-      const snapshot = await read();
-      if (disposed) return;
+      const snapshot = await api.getSnapshot();
+      // An answer from before or during a pause still brings past results, but its
+      // round may be over; and it never replaces a newer read.
+      const roundIsFresh = startedIn === epoch && active !== false;
+      if (disposed || (!roundIsFresh && !store.getState().roundIsStale)) return;
       onSnapshot?.(snapshot);
 
       const previous = store.getState();
       setState({
-        currentRound: keepIfEqual(previous.currentRound, snapshot.currentRound),
         recentSpins: keepIfEqual(previous.recentSpins, snapshot.recentSpins),
         recentWins: keepIfEqual(previous.recentWins, snapshot.recentWins),
-        activeBets: keepIfEqual(previous.activeBets, snapshot.activeBets),
-        roundParticipants: keepIfEqual(previous.roundParticipants, snapshot.roundParticipants),
         lastSettledBets: keepIfEqual(previous.lastSettledBets, snapshot.lastSettledBets),
+        ...(roundIsFresh && {
+          currentRound: keepIfEqual(previous.currentRound, snapshot.currentRound),
+          activeBets: keepIfEqual(previous.activeBets, snapshot.activeBets),
+          roundParticipants: keepIfEqual(previous.roundParticipants, snapshot.roundParticipants),
+          roundIsStale: false,
+        }),
       });
 
       const { userId } = identity();
@@ -141,13 +160,14 @@ export function createRouletteTableController({
       setState({ tableMessage: null });
     })()
       .catch((error: unknown) => {
+        if (startedIn !== epoch) return;
         setState({
           tableMessage: getErrorMessage(error, 'Nie udało się zsynchronizować stołu ruletki.'),
         });
       })
       .finally(() => {
         setState({ isLoading: false, isRefreshing: false });
-        snapshotPromise = null;
+        if (snapshotPromise === promise) snapshotPromise = null;
       });
 
     snapshotPromise = promise;
@@ -171,15 +191,21 @@ export function createRouletteTableController({
       return roundStatePromise;
     }
 
+    const startedIn = epoch;
+    const canWrite = writeGuard();
     const promise = (async () => {
       const attemptedAdvanceKeys = new Set<string>();
 
       do {
         roundStateRerunRequested = false;
         let didAdvanceRound = false;
-        const round = store.getState().currentRound;
+        // Read the table before acting on its round.
+        const readFirst = store.getState().roundIsStale;
+        if (readFirst) await syncSnapshot();
+        if (startedIn !== epoch) return;
+        const { currentRound: round } = store.getState();
 
-        if (round) {
+        if (round && canWrite()) {
           const targetMs = getRouletteCountdownTargetMs(round);
           const advanceKey = `${round.id}:${round.phase}`;
           if (targetMs !== null && now() >= targetMs && !attemptedAdvanceKeys.has(advanceKey)) {
@@ -199,12 +225,13 @@ export function createRouletteTableController({
           }
         }
 
+        if (startedIn !== epoch) return;
         if (didAdvanceRound) {
           await syncFreshSnapshot();
-        } else {
+        } else if (!readFirst) {
           await syncSnapshot();
         }
-      } while (roundStateRerunRequested && !disposed);
+      } while (roundStateRerunRequested && !disposed && startedIn === epoch);
     })().finally(() => {
       if (roundStatePromise === promise) {
         roundStatePromise = null;
@@ -222,62 +249,79 @@ export function createRouletteTableController({
     }
   };
 
-  const scheduleNextSync = () => {
+  const nextSyncDelayMs = () => {
+    const { currentRound, roundIsStale } = store.getState();
+    // Betting waits for the first good read, so do not idle after a failed one.
+    if (roundIsStale) return ROULETTE_SYNC_FALLBACK_MS;
+    return getRouletteNextSyncDelayMs(currentRound, now());
+  };
+
+  const scheduleNextSync = (delayMs = nextSyncDelayMs()) => {
     clearNextSync();
     if (disposed || !active) {
       return;
     }
 
-    nextSyncTimer = timers.setTimeout(
-      () => {
-        nextSyncTimer = null;
-        void syncRoundState().finally(() => {
-          // A snapshot can legitimately return the same round (including
-          // null) or fail transiently. Keep polling in both cases.
-          scheduleNextSync();
-        });
-      },
-      getRouletteNextSyncDelayMs(store.getState().currentRound, now()),
-    );
+    nextSyncTimer = timers.setTimeout(() => {
+      nextSyncTimer = null;
+      const startedIn = epoch;
+      void syncRoundState().finally(() => {
+        // A snapshot can legitimately return the same round (including
+        // null) or fail transiently. Keep polling in both cases.
+        if (startedIn === epoch) scheduleNextSync();
+      });
+    }, delayMs);
   };
 
-  const syncOnResume = () => {
-    clearNextSync();
-    void syncRoundState().finally(scheduleNextSync);
+  /**
+   * The stored round is old from here on: it leaves the screen until the next fresh
+   * read, and requests still on their way (they may hang) are not waited for.
+   */
+  const expireRound = () => {
+    epoch += 1;
+    snapshotPromise = null;
+    roundStatePromise = null;
+    setState({ currentRound: null, activeBets: [], roundParticipants: [], roundIsStale: true });
   };
 
   const setActive = (nextActive: boolean) => {
     if (disposed || nextActive === active) return;
+    const opening = active === null;
     active = nextActive;
 
     if (!active) {
       clearNextSync();
+      expireRound();
       return;
     }
 
-    if (!started) {
-      started = true;
-      // The poll delay follows the live round: re-arm whenever it changes.
-      unsubscribeStore = store.subscribe((state, previous) => {
-        if (state.currentRound !== previous.currentRound) scheduleNextSync();
-      });
+    // The poll delay follows the live round: re-arm whenever it changes or becomes known.
+    unsubscribeStore ??= store.subscribe((state, previous) => {
+      if (state.currentRound !== previous.currentRound || state.roundIsStale !== previous.roundIsStale) {
+        scheduleNextSync();
+      }
+    });
+
+    if (opening) {
       void syncSnapshot(true);
       scheduleNextSync();
       return;
     }
 
-    syncOnResume();
+    expireRound();
+    scheduleNextSync(0);
   };
 
-  const placeBet = async ({ betType, betValue, stake }: PlaceBetInput) => {
+  const placeBet = async ({ betType, betValue, stake }: PlaceBetInput, canSend = writeGuard()) => {
     setState({ isPlacingBet: true });
 
     try {
       const { userId, username, avatarUrl } = identity();
-      const acceptedBet = await api.placeBet({ userId, betType, betValue, stake });
+      const acceptedBet = await api.placeBet({ userId, betType, betValue, stake }, canSend);
 
-      if (!disposed) {
-        const { activeBets, roundParticipants } = store.getState();
+      const { activeBets, roundParticipants, roundIsStale } = store.getState();
+      // Paused meanwhile: the round is hidden, and the next fresh read brings the bet.
+      if (!disposed && !roundIsStale) {
         setState({
           activeBets: [acceptedBet, ...activeBets],
           roundParticipants: upsertLocalRoundParticipant(roundParticipants, {
@@ -305,5 +349,5 @@ export function createRouletteTableController({
     unsubscribeStore = null;
   };
 
-  return { setActive, syncSnapshot, syncFreshSnapshot, syncRoundState, placeBet, dispose };
+  return { setActive, syncSnapshot, syncFreshSnapshot, syncRoundState, writeGuard, placeBet, dispose };
 }

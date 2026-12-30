@@ -6,6 +6,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { useProfile, useUserId } from '@/features/auth/auth-store';
 import { useBootHold } from '@/features/boot/boot-store';
+import { useIsOffline } from '@/lib/connectivity';
 import { createStyles } from '@/theme';
 import { Text } from '@/ui';
 
@@ -43,7 +44,9 @@ function RouletteTable({ userId }: { userId: string }) {
   const [barHeight, setBarHeight] = useState(0);
   const isLoading = useRouletteTable((state) => state.isLoading);
   useRouletteTableSync(userId);
-  useBootHold(isLoading);
+  // Offline the first read waits for the connection; the boot overlay must not.
+  const offline = useIsOffline();
+  useBootHold(isLoading && !offline);
 
   return (
     <View style={styles.root}>

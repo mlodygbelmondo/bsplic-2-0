@@ -1,5 +1,5 @@
 import { Pressable, View } from 'react-native';
-import Animated from 'react-native-reanimated';
+import Animated, { type CSSTransitionProperties } from 'react-native-reanimated';
 import { useStore } from 'zustand';
 
 import { haptics } from '@/lib/haptics';
@@ -16,8 +16,8 @@ export const FILTER_BAR_HEIGHT = 47.2;
 const TRANSITION = {
   transitionProperty: ['transform', 'opacity'],
   transitionDuration: ['180ms', '160ms'],
-  transitionTimingFunction: 'ease' as const,
-};
+  transitionTimingFunction: 'ease',
+} satisfies CSSTransitionProperties;
 
 /**
  * Phone filter bar (`social-edge-filter`): four equal tabs over the top of the

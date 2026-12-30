@@ -53,11 +53,6 @@ export function CommentNodeView({
   };
   const openAuthor = () => router.push({ pathname: '/profile/[userId]', params: { userId: node.user_id } });
 
-  const handleReply = async (content: string, image?: SocialImageAttachment) => {
-    await onAddComment(content, node.id, image);
-    setReplying(false);
-  };
-
   return (
     <View style={[styles.node, depth > 0 && styles.nested]}>
       <View style={styles.row}>
@@ -83,12 +78,7 @@ export function CommentNodeView({
         <View style={styles.main}>
           <View style={styles.bubble}>
             <View style={styles.meta}>
-              <Text
-                accessibilityRole="link"
-                numberOfLines={1}
-                onPress={openAuthor}
-                style={styles.username}
-              >
+              <Text accessibilityRole="link" numberOfLines={1} onPress={openAuthor} style={styles.username}>
                 {node.username}
               </Text>
               <Text style={styles.time}>{formatCommentTime(node.created_at, now)}</Text>
@@ -126,10 +116,10 @@ export function CommentNodeView({
           {replying ? (
             <View style={styles.replyInput}>
               <CommentInput
-                onSubmit={handleReply}
+                onSubmit={(content, image) => onAddComment(content, node.id, image)}
                 disabled={disabled}
                 placeholder={`Odpowiedz @${node.username}...`}
-                onCancel={() => setReplying(false)}
+                onDismiss={() => setReplying(false)}
                 currentUserId={currentUserId}
                 autoFocus
               />
@@ -170,7 +160,13 @@ const useStyles = createStyles(() => ({
   avatarText: { fontSize: 10, fontWeight: '700', color: social.primary },
   main: { flex: 1, minWidth: 0 },
   // `.social-comment-bubble rounded-2xl bg-muted px-3 py-2`.
-  bubble: { borderRadius: 16, borderCurve: 'continuous', backgroundColor: social.muted, paddingHorizontal: 12, paddingVertical: 8 },
+  bubble: {
+    borderRadius: 16,
+    borderCurve: 'continuous',
+    backgroundColor: social.muted,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
   // `flex items-baseline gap-2`.
   meta: { flexDirection: 'row', alignItems: 'baseline', gap: 8 },
   username: { flexShrink: 1, fontSize: 12, lineHeight: 16, fontWeight: '600', color: social.foreground },

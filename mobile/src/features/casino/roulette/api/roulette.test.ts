@@ -8,6 +8,7 @@ vi.mock('expo-crypto', () => ({ randomUUID: () => 'request-1' }));
 
 vi.mock('@/lib/supabase', () => ({
   supabase: {
+    auth: { getSession: async () => ({}) },
     rpc: (...args: unknown[]) => rpcMock(...args),
   },
 }));
@@ -173,7 +174,7 @@ describe('roulette api', () => {
     });
 
     await expect(
-      placeRouletteBet({ userId: 'user-1', betType: 'color', betValue: 'red', stake: 25 }),
+      placeRouletteBet({ userId: 'user-1', betType: 'color', betValue: 'red', stake: 25 }, () => true),
     ).resolves.toMatchObject({ id: 'bet-1', round_id: 'round-1', bet_type: 'color' });
 
     expect(rpcMock).toHaveBeenCalledWith('place_roulette_table_bet', {
@@ -204,7 +205,7 @@ describe('roulette api', () => {
       .mockResolvedValueOnce({ data: [bet], error: null });
 
     await expect(
-      placeRouletteBet({ userId: 'user-1', betType: 'color', betValue: 'red', stake: 25 }),
+      placeRouletteBet({ userId: 'user-1', betType: 'color', betValue: 'red', stake: 25 }, () => true),
     ).resolves.toMatchObject({ id: 'bet-1' });
 
     expect(rpcMock).toHaveBeenCalledTimes(2);
@@ -215,7 +216,7 @@ describe('roulette api', () => {
     rpcMock.mockResolvedValue({ data: [], error: null });
 
     await expect(
-      placeRouletteBet({ userId: 'user-1', betType: 'color', betValue: 'red', stake: 25 }),
+      placeRouletteBet({ userId: 'user-1', betType: 'color', betValue: 'red', stake: 25 }, () => true),
     ).rejects.toThrow('Zakład nie został zapisany');
   });
 
@@ -226,7 +227,7 @@ describe('roulette api', () => {
     });
 
     await expect(
-      placeRouletteBet({ userId: 'user-1', betType: 'straight', betValue: '0', stake: 1 }),
+      placeRouletteBet({ userId: 'user-1', betType: 'straight', betValue: '0', stake: 1 }, () => true),
     ).rejects.toThrow('Stół ruletki jest teraz synchronizowany. Spróbuj ponownie za chwilę.');
   });
 
